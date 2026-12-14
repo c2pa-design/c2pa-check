@@ -652,7 +652,7 @@ pub struct LocalIdentity {
 pub fn generate_identity(common_name: &str) -> Result<LocalIdentity, CarryError> {
     use rcgen::{
         date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-        KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+        Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     };
 
     let fail = |e: rcgen::Error| CarryError::Sign(e.to_string());
@@ -688,7 +688,9 @@ pub fn generate_identity(common_name: &str) -> Result<LocalIdentity, CarryError>
     leaf.use_authority_key_identifier_extension = true;
     leaf.not_before = date_time_ymd(2025, 1, 1);
     leaf.not_after = date_time_ymd(2044, 12, 31);
-    let leaf_cert = leaf.signed_by(&leaf_key, &ca_cert, &ca_key).map_err(fail)?;
+    let leaf_cert = leaf
+        .signed_by(&leaf_key, &Issuer::from_params(&ca, &ca_key))
+        .map_err(fail)?;
 
     Ok(LocalIdentity {
         chain_pem: format!("{}{}", leaf_cert.pem(), ca_cert.pem()),

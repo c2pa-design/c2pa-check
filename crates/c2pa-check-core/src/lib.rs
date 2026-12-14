@@ -28,7 +28,7 @@ pub use trust::TrustBundle;
 
 pub const ENGINE_NAME: &str = "c2pa-check-core";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const C2PA_VERSION: &str = "0.91.5";
+pub const C2PA_VERSION: &str = "0.92.8";
 const VALID_EKUS: &str = include_str!("valid_ekus.cfg");
 
 #[derive(Debug, Clone)]
@@ -294,7 +294,7 @@ pub fn verify(
 mod tests {
     use rcgen::{
         date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
-        KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+        Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
     };
 
     use super::*;
@@ -324,7 +324,9 @@ mod tests {
         leaf.not_before = date_time_ymd(2025, 1, 1);
         leaf.not_after = date_time_ymd(2025, 6, 1);
         leaf.use_authority_key_identifier_extension = true;
-        let leaf_cert = leaf.signed_by(&leaf_key, &ca_cert, &ca_key).expect("leaf");
+        let leaf_cert = leaf
+            .signed_by(&leaf_key, &Issuer::from_params(&ca, &ca_key))
+            .expect("leaf");
 
         (
             format!("{}{}", leaf_cert.pem(), ca_cert.pem()),

@@ -17,7 +17,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -26,7 +26,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y musl-tools
           echo "CC_$(echo '${{ matrix.target }}' | tr - _)=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo build --release --target ${{ matrix.target }} -p c2pa-check
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: c2pa-check-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/c2pa-check*
@@ -38,18 +38,20 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
       - run: node npm/publish.mjs dist "${GITHUB_REF_NAME#v}" --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
       - name: Verify npm provenance and integrity
+        env:
+          NODE_AUTH_TOKEN: XXXXX-XXXXX-XXXXX-XXXXX
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
@@ -70,8 +72,8 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           path: dist
       - name: Package
@@ -89,7 +91,7 @@ jobs:
           done
           (cd out && sha256sum * > SHA256SUMS)
           cat out/SHA256SUMS
-      - uses: actions/attest-build-provenance@v3
+      - uses: actions/attest-build-provenance@v4
         with:
           subject-path: out/c2pa-check-*
       - name: Publish release assets
@@ -113,7 +115,7 @@ jobs:
       - name: Skip without a tap token
         if: env.TAP_TOKEN == ''
         run: echo "::notice::TAP_TOKEN is not set; the Homebrew formula was not updated"
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         if: env.TAP_TOKEN != ''
         with:
           repository: c2pa-design/homebrew-tap
