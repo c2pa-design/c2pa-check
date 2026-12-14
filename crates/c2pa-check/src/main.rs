@@ -150,13 +150,13 @@ format, and the Node.js version when run through npx.\n\nExit codes: 0 every che
 parentOf ingredient and c2pa.transcoded / c2pa.resized actions, so the chain back to the \
 generator survives the conversion.\n\nSigner, in order: C2PA_SIGN_CERT + C2PA_SIGN_KEY (your \
 certificate, or *_FILE paths); C2PA_API_KEY (or the deprecated C2PA_DESIGN_API_KEY; signs as your organization via \
-c2pa.design, falls back to a local key if unavailable); otherwise a local key kept in \
-~/.config/c2pa-check/identity.\n\nComposites: --compose A B ... --to OUTPUT signs OUTPUT as a \
+c2pa.design); otherwise a local key kept in \
+~/.config/c2pa-check/identity. --signer own|hosted|local names one. A signer that is \
+configured signs or the command fails; carry never signs with another one.\n\nComposites: --compose A B ... --to OUTPUT signs OUTPUT as a \
 new work (c2pa.created, or c2pa.edited with --edited) with every source attached as a \
 componentOf ingredient. With C2PA_API_KEY and a verified domain c2pa.design signs it when \
-every component credential validates and at least one source has one; otherwise it is signed \
-with the local key and a warning.\n\nExit codes: 0 carried and verified, 1 \
---strict and a file has no or an ambiguous original, 2 usage or I/O error, 5 refused (rule in \
+every component credential validates and at least one source has one.\n\nExit codes: 0 carried and verified, 1 \
+--strict and a file has no or an ambiguous original, 2 usage or I/O error, 4 c2pa.design could not sign (code in --json), 5 refused (rule in \
 --json: different_picture, source_unsigned, low_quality, not_comparable, or the rule \
 c2pa.design returned with carry_rejected)."
     )]
@@ -350,7 +350,7 @@ fn run(mut cli: Cli) -> anyhow::Result<u8> {
             let verifier = verifier_for(&bundle, cli.trust.into())?;
             let project = config::project(cli.config.as_deref())?;
 
-            return carry_cmd::run(args, &verifier, project);
+            return carry_cmd::run(args, &verifier, project, cli.offline);
         }
         Some(Command::Login(args)) => return login::run(&args),
         Some(Command::ReportSend { body }) => {

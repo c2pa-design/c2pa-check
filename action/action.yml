@@ -50,14 +50,18 @@ inputs:
     description: Folder of signed originals, paired with the converted files by file name (with carry).
     required: false
     default: ""
+  signer:
+    description: "own | hosted | local: who signs a carry (with carry). Empty takes the first one configured; name it so a missing secret fails the job."
+    required: false
+    default: ""
   output:
     description: "Write the report to this file instead of the log (e.g. c2pa-check.xml with format junit). Empty prints to the log."
     required: false
     default: ""
   version:
-    description: Release tag of c2pa-check to run (e.g. v0.6.3), or latest.
+    description: Release tag of c2pa-check to run (e.g. v0.7.0), or latest.
     required: false
-    default: v0.6.3
+    default: v0.7.0
 
 outputs:
   coverage:
@@ -97,23 +101,32 @@ runs:
       env:
         INPUT_PATHS: ${{ inputs.paths }}
         INPUT_FROM_DIR: ${{ inputs.from-dir }}
+        INPUT_SIGNER: ${{ inputs.signer }}
       run: |
         set -uo pipefail
         if [ -z "$INPUT_PATHS" ] || [ -z "$INPUT_FROM_DIR" ]; then
           echo "::error::carry needs paths and from-dir"
           exit 2
         fi
-        c2pa-check carry "$INPUT_PATHS" --from-dir "$INPUT_FROM_DIR" --json > carry.json
+        args=(--from-dir "$INPUT_FROM_DIR" --json)
+        if [ -n "$INPUT_SIGNER" ]; then args+=(--signer "$INPUT_SIGNER"); fi
+        c2pa-check carry "$INPUT_PATHS" "${args[@]}" > carry.json
         status=$?
+        if [ ! -s carry.json ]; then
+          echo "::error::carry did not start. See the message above."
+          exit "$status"
+        fi
         {
           echo "### Content Credentials carried"
           echo
           echo "| File | Status | Signer | Rule or credential |"
           echo "|---|---|---|---|"
-          jq -r '(if type == "array" then .[] else . end) | "| \(.output // .derived) | \(.status) | \(.signer // "") | \(.rule // .credential_status // .message // "") |"' carry.json
+          jq -r '(if type == "array" then .[] else . end) | "| \(.output // .derived) | \(.status) | \(.signer // "") | \(.rule // .code // .credential_status // .message // "") |"' carry.json
         } >> "$GITHUB_STEP_SUMMARY"
         if [ "$status" -eq 5 ]; then
           echo "::error::carry was refused for at least one file (see rule in the job summary)."
+        elif [ "$status" -eq 4 ]; then
+          echo "::error::c2pa.design could not sign, so nothing was signed with another key (see code in the job summary)."
         elif [ "$status" -ne 0 ]; then
           echo "::error::carry failed for at least one file. See the job summary."
         fi

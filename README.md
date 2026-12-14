@@ -39,7 +39,7 @@ to the check command. JUnit marks every target that is not `valid_trusted` as a 
 | `1` | expectation, coverage or baseline failed · `apply --wait` ended with a domain pending · `doctor` found a failing check · `carry --strict` found an unpaired, ambiguous or unsigned original |
 | `2` | usage or I/O error |
 | `3` | unreadable asset (missing or unreadable local file, over 64 MiB, malformed manifest) |
-| `4` | a URL could not be fetched · `register` could not reach the API |
+| `4` | a URL could not be fetched · `register` could not reach the API · c2pa.design could not sign for `carry` (`code` in `--json`) |
 | `5` | `carry` refused (rule in `--json`) |
 
 ## Check your setup
@@ -114,7 +114,7 @@ process (the command does not wait for it) and prints what it sends. No file nam
 ## In CI
 
 ```yaml
-- uses: c2pa-design/c2pa-check/action@v0.6.3
+- uses: c2pa-design/c2pa-check/action@v0.7.0
   with:
     paths: "public/**/*.{jpg,png,webp}"
     coverage: 100
@@ -122,13 +122,13 @@ process (the command does not wait for it) and prints what it sends. No file nam
     output: c2pa-check.xml
 ```
 
-The action installs the release named by `version` (default `v0.6.3`) and checks it against the
+The action installs the release named by `version` (default `v0.7.0`) and checks it against the
 release's `SHA256SUMS` before running it. Every release publishes `SHA256SUMS` and a GitHub
 build-provenance attestation (`gh attestation verify c2pa-check-<target>.tar.gz -R
 c2pa-design/c2pa-check`); the npm packages are published with npm provenance
 (`npm audit signatures`).
 
-Outside GitHub Actions, any image with Node.js 18+ runs `npx -y c2pa-check@0.6.3`
+Outside GitHub Actions, any image with Node.js 18+ runs `npx -y c2pa-check@0.7.0`
 (`node:22-bookworm-slim` is the smallest that also has the glibc tools most pipelines expect;
 the binary itself is static musl, so `node:22-alpine` works too). Pin the version so `npx` hits
 its cache instead of resolving `latest` on every run, and cache `~/.npm` between jobs; or skip
@@ -163,14 +163,20 @@ c2pa-check carry --from hero.png --to hero.webp --watermark      # also an invis
 
 Pictures are compared first by perceptual hash; a different picture or an original without a
 credential is refused with exit `5`. With an API key, c2pa.design checks the carry again and
-signs only an honest one; if hosted signing is unavailable, `carry` signs locally and warns.
+signs only an honest one.
+
+One signer signs the whole run. When it cannot (rejected or test key, spent quota, no network),
+`carry` writes nothing and exits `4`; it never signs with another identity. Only a run with
+nothing configured uses the local key, and warns. `--signer own|hosted|local` names the signer,
+so a secret missing from CI is exit `2` instead of a local signature. `--offline` with an API key
+is exit `2` too: add `--signer local`.
 Never `COPY` or `ARG` a key into a Docker image: use `RUN --mount=type=secret`.
 
 | Case | Result |
 |---|---|
 | `--edited` and the output is not the same picture (`different_picture`, `low_quality`, `not_comparable`) | signed as an edit of the source: `parentOf`, `c2pa.opened` + `c2pa.edited`, status `composed`, exit `0` |
 | `--out` already holds a valid credential from the same sources and the same pixels as `--to` | `skipped`: the file is untouched, nothing is sent, no signature is spent |
-| `--out` was signed with the local key and a key or certificate is now set | signed again |
+| The output was signed with the local key and a key or certificate is now set | signed again |
 | `--from-dir` and an original holds no credential | `unsigned`, passed over, exit `0` (`--strict`: exit `1`) |
 | `--watermark` (needs `C2PA_API_KEY`) | c2pa.design embeds an Adobe TrustMark with an identifier issued to your organization and the manifest gets a `c2pa.soft-binding` assertion, so a copy that loses its credential is matched to the original. JPEG, PNG, WebP only (`watermark_unsupported`, exit `5`); not with `--compose`; a rerun with `--out` keeps the watermarked file |
 | Size | a credential adds about 6 KB plus the manifest store of each signed source (22 KB in a generator PNG we measured) |
@@ -182,8 +188,9 @@ Never `COPY` or `ARG` a key into a Docker image: use `RUN --mount=type=secret`.
  "source": "hero.png", "derived": "hero.webp"}
 ```
 
-`status` is `carried | composed | skipped | refused | error | unpaired | ambiguous | unsigned`; `output`
-is the file written; `credential_status` is how the written file verifies. `rule` is set on a
+`status` is `carried | composed | skipped | refused | unavailable | error | unpaired | ambiguous |
+unsigned`; `code` is the API error code of an `unavailable` signer (`unreachable` without an answer);
+`output` is the file written; `credential_status` is how the written file verifies. `rule` is set on a
 refusal: `different_picture`, `source_unsigned`, `low_quality`, `not_comparable`, or the rule
 c2pa.design returned with `carry_rejected` (`source_invalid`, `ingredient_mismatch`,
 `action_not_allowed`, `generator_changed`, `certificate_mismatch`, …). Refusals exit `5`.
@@ -205,7 +212,7 @@ c2pa-check carry --compose base.png logo.png --to banner.webp --edited   # base.
 c2pa.design signs a composite for an organization with a verified domain when every component
 credential validates and at least one source has one (refusals: `component_invalid`,
 `component_unsigned`, `ingredient_mismatch`, `action_not_allowed`, `generator_changed`). Without
-a verified domain the composite is signed with the local key and `carry` warns. That the pixels
+a verified domain it is not signed: exit `4`, `signing_disabled`. That the pixels
 come from the listed sources is your statement; c2pa.design vouches for the account.
 
 ## For AI agents

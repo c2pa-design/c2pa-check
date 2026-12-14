@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{anyhow, Context};
 use base64::Engine as _;
@@ -10,32 +9,26 @@ use c2pa_check_core::carry::{
     PLACEHOLDER_LEN,
 };
 use c2pa_check_core::media::mime_from_extension;
-use c2pa_check_core::report::CredentialStatus;
+use c2pa_check_core::report::{CredentialStatus, Report};
 use c2pa_check_core::{Options, Verifier};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::api::Api;
-use crate::env;
+use crate::api::{Api, ApiError};
+use crate::{env, telemetry};
 
 pub const EXIT_REFUSED: u8 = 5;
 pub const EXIT_UNPAIRED: u8 = 1;
 pub const EXIT_ERROR: u8 = 2;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const EXIT_UNAVAILABLE: u8 = 4;
 const MAX_WORKERS: usize = 8;
 const MAX_COMPOSE_SOURCES: usize = 256;
 const MAX_MEDIA_BYTES: u64 = 64 * 1024 * 1024;
-const FALLBACK_CODES: [&str; 7] = [
-    "usage_limit_exceeded",
-    "rate_limited",
-    "signing_disabled",
-    "signing_unavailable",
-    "unauthorized",
-    "forbidden",
-    "timeout",
-];
+const CODE_SIGNING_DISABLED: &str = "signing_disabled";
+const CODE_UNREACHABLE: &str = "unreachable";
 const LOCAL_NAME: &str = "c2pa-check local identity";
+const MODE_HOSTED: &str = "hosted";
 const MODE_LOCAL: &str = "local";
 const COMPONENT_TITLE: &str = "component";
 const EDIT_RULES: [&str; 3] = [
@@ -44,7 +37,16 @@ const EDIT_RULES: [&str; 3] = [
     carry::RULE_NOT_COMPARABLE,
 ];
 const BOUNDARY_BYTES: usize = 12;
+const UNAVAILABLE_HINT: &str = "nothing was signed; run `c2pa-check doctor` to check the key, or pass --signer local to sign with a local key";
 const SIGNER_HINT: &str = "set C2PA_API_KEY to sign as your organization, or C2PA_SIGN_CERT and C2PA_SIGN_KEY to sign with your own certificate";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum SignerChoice {
+    Auto,
+    Own,
+    Hosted,
+    Local,
+}
 
 #[derive(Args)]
 pub struct CarryArgs {
@@ -96,6 +98,13 @@ pub struct CarryArgs {
         help = "also embed an invisible TrustMark watermark with an identifier issued by c2pa.design, so a copy that loses its credential can be traced back (needs C2PA_API_KEY)"
     )]
     watermark: bool,
+    #[arg(
+        long,
+        value_enum,
+        default_value = "auto",
+        help = "who signs: own certificate, c2pa.design (hosted) or a local key; auto takes the first one configured. If that signer cannot sign, carry fails and never signs with another one"
+    )]
+    signer: SignerChoice,
     #[arg(long, help = "print one JSON document")]
     json: bool,
     #[arg(
@@ -115,25 +124,16 @@ pub struct KeygenArgs {
     stdout: bool,
 }
 
-#[derive(Clone)]
-enum Mode {
-    Own {
-        chain: String,
-        key: String,
-    },
-    Hosted {
-        base: String,
-        key: String,
-        project: Option<String>,
-    },
-    Local,
+struct Certificate {
+    chain: String,
+    key: String,
+    key_path: Option<PathBuf>,
 }
 
-#[derive(Clone, Copy)]
-struct Endpoint<'a> {
-    base: &'a str,
-    key: &'a str,
-    project: Option<&'a str>,
+enum Mode {
+    Own { chain: String, key: String },
+    Hosted(Api),
+    Local { chosen: bool },
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -141,6 +141,8 @@ struct Item {
     status: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -166,8 +168,6 @@ struct Item {
     watermark_id: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-    #[serde(skip)]
-    signer_warnings: Vec<String>,
 }
 
 struct Run<'a> {
@@ -179,15 +179,22 @@ struct Run<'a> {
     watermark: bool,
     local: Mutex<Option<LocalIdentity>>,
     identity_note: Mutex<Option<String>>,
-    chain: Mutex<Option<Certificate>>,
-    warnings: Vec<String>,
+    hosted: Mutex<Option<HostedSigner>>,
+    unavailable: OnceLock<Unavailable>,
 }
 
-pub fn run(args: CarryArgs, verifier: &Verifier, project: Option<String>) -> anyhow::Result<u8> {
-    let (mode, warnings) = mode_from_env(project);
-    if args.watermark && !matches!(mode, Mode::Hosted { .. }) {
+pub fn run(
+    args: CarryArgs,
+    verifier: &Verifier,
+    project: Option<String>,
+    offline: bool,
+) -> anyhow::Result<u8> {
+    let mode = choose(args.signer, offline, own_certificate, || {
+        env::api_key().map(|key| Api::new(env::api_base(), key).with_project(project))
+    })?;
+    if args.watermark && !matches!(mode, Mode::Hosted(_)) {
         anyhow::bail!(
-            "--watermark needs C2PA_API_KEY: the identifier is issued and embedded by c2pa.design"
+            "--watermark needs hosted signing (C2PA_API_KEY): the identifier is issued and embedded by c2pa.design"
         );
     }
     if args.watermark && !args.compose.is_empty() {
@@ -202,8 +209,8 @@ pub fn run(args: CarryArgs, verifier: &Verifier, project: Option<String>) -> any
         watermark: args.watermark,
         local: Mutex::new(None),
         identity_note: Mutex::new(None),
-        chain: Mutex::new(None),
-        warnings,
+        hosted: Mutex::new(None),
+        unavailable: OnceLock::new(),
     };
 
     let items = match (&args.from, &args.to, &args.from_dir) {
@@ -238,6 +245,9 @@ fn exit_code(items: &[Item], strict: bool) -> u8 {
     if items.iter().any(|i| i.status == "error") {
         return EXIT_ERROR;
     }
+    if items.iter().any(|i| i.status == "unavailable") {
+        return EXIT_UNAVAILABLE;
+    }
     if items.iter().any(|i| i.status == "refused") {
         return EXIT_REFUSED;
     }
@@ -264,9 +274,16 @@ fn report(items: &[Item], json: bool) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    let mut unavailable = 0;
     for item in items {
         for warning in &item.warnings {
             eprintln!("warning: {}: {warning}", item.derived);
+        }
+        if item.status == "unavailable" && item.code.as_deref() != Some(CODE_SIGNING_DISABLED) {
+            unavailable += 1;
+            if unavailable > 1 {
+                continue;
+            }
         }
         match item.status {
             "carried" => println!(
@@ -301,6 +318,9 @@ fn report(items: &[Item], json: bool) -> anyhow::Result<()> {
                 item.message.as_deref().unwrap_or_default()
             ),
         }
+    }
+    if unavailable > 1 {
+        eprintln!("not signed for the same reason: {} more", unavailable - 1);
     }
     Ok(())
 }
@@ -420,7 +440,6 @@ fn carry_one(context: &Run<'_>, source_path: &Path, derived_path: &Path, out_pat
     let mut item = Item {
         derived: derived_path.display().to_string(),
         source: Some(source_path.display().to_string()),
-        warnings: context.warnings.clone(),
         ..Item::default()
     };
     let result = carry_inner(context, source_path, derived_path, out_path, &mut item);
@@ -436,7 +455,6 @@ fn compose_one(
     let mut item = Item {
         derived: output_path.display().to_string(),
         sources: sources.iter().map(|p| p.display().to_string()).collect(),
-        warnings: context.warnings.clone(),
         ..Item::default()
     };
     let result = compose_inner(context, sources, output_path, out_path, &mut item);
@@ -455,15 +473,17 @@ fn settle(context: &Run<'_>, mut item: Item, result: Result<(), Failure>) -> Ite
             item.status = "error";
             item.message = Some(format!("{err:#}"));
         }
-    }
-    if matches!(item.status, "carried" | "composed") {
-        if item.signer_mode == Some(MODE_LOCAL) {
-            if let Ok(mut note) = context.identity_note.lock() {
-                item.signer_warnings.extend(note.take());
-            }
+        Err(Failure::Unavailable(reason)) => {
+            telemetry::note(&format!("api.{}.{}", reason.status, reason.code));
+            item.status = "unavailable";
+            item.message = Some(format!("{}; {UNAVAILABLE_HINT}", reason.message));
+            item.code = Some(reason.code);
         }
-        item.signer_warnings.dedup();
-        item.warnings.append(&mut item.signer_warnings);
+    }
+    if matches!(item.status, "carried" | "composed") && item.signer_mode == Some(MODE_LOCAL) {
+        if let Ok(mut note) = context.identity_note.lock() {
+            item.warnings.extend(note.take());
+        }
     }
     item
 }
@@ -496,6 +516,13 @@ struct Output<'a> {
     out: &'a Path,
 }
 
+fn outgrown(context: &Run<'_>, report: &Report) -> bool {
+    let signer = report.signer.as_ref();
+    let name = signer.and_then(|s| s.common_name.as_deref().or(s.organization.as_deref()));
+
+    name == Some(LOCAL_NAME) && !matches!(context.mode, Mode::Local { .. })
+}
+
 fn output_is_current(
     context: &Run<'_>,
     output: &Output<'_>,
@@ -519,14 +546,9 @@ fn output_is_current(
         report.credential.status,
         CredentialStatus::ValidTrusted | CredentialStatus::ValidUntrusted
     );
-    let local = report
-        .signer
-        .and_then(|s| s.common_name.or(s.organization))
-        .is_some_and(|name| name == LOCAL_NAME);
-    let upgrade = local && !matches!(context.mode, Mode::Local);
 
     let current = valid
-        && !upgrade
+        && !outgrown(context, &report)
         && if context.watermark {
             carry::watermarked_from(
                 (&signed, mime),
@@ -604,31 +626,9 @@ fn compose_signed(
         edited: context.edited,
         title: title.as_deref(),
     };
-    let hosted = match &context.mode {
-        Mode::Hosted { base, key, project } => match hosted_compose(
-            context,
-            Endpoint {
-                base,
-                key,
-                project: project.as_deref(),
-            },
-            &work,
-            item,
-        ) {
-            Ok(done) => Some(done),
-            Err(Hosted::Fallback(reason)) => {
-                item.signer_warnings.push(format!(
-                    "hosted signing unavailable ({reason}); signed with a local key. {SIGNER_HINT}"
-                ));
-                None
-            }
-            Err(Hosted::Failure(failure)) => return Err(failure),
-        },
-        _ => None,
-    };
-    let (outcome, mode) = match hosted {
-        Some(outcome) => (outcome, "hosted"),
-        None => {
+    let (outcome, mode) = match &context.mode {
+        Mode::Hosted(api) => (hosted_compose(context, api, &work, item)?, MODE_HOSTED),
+        _ => {
             let (signer, mode) = local_signer(context)?;
             (work.compose(signer.as_ref())?, mode)
         }
@@ -711,9 +711,41 @@ fn verify_and_write(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unavailable {
+    status: u16,
+    code: String,
+    message: String,
+}
+
+impl From<ApiError> for Unavailable {
+    fn from(err: ApiError) -> Self {
+        Self {
+            status: err.status,
+            message: err.to_string(),
+            code: match (err.status, err.code.is_empty()) {
+                (0, _) => CODE_UNREACHABLE.into(),
+                (status, true) => format!("http_{status}"),
+                _ => err.code,
+            },
+        }
+    }
+}
+
 enum Failure {
     Refused(Option<String>, String),
     Error(anyhow::Error),
+    Unavailable(Unavailable),
+}
+
+impl From<ApiError> for Failure {
+    fn from(err: ApiError) -> Self {
+        match err.status {
+            _ if err.code == "carry_rejected" => Self::Refused(err.rule, err.detail),
+            0 | 401..=404 | 409 | 429 | 500.. => Self::Unavailable(err.into()),
+            _ => Self::Error(anyhow!(err)),
+        }
+    }
 }
 
 impl From<anyhow::Error> for Failure {
@@ -746,7 +778,12 @@ fn carry_inner(
 
     carry::require_credential(&source, source_mime)?;
 
-    if carry::already_carried(&source, source_mime, &converted, derived_mime) {
+    if carry::already_carried(&source, source_mime, &converted, derived_mime)
+        && !context
+            .verifier
+            .verify(&converted, derived_mime, &Options::default())
+            .is_ok_and(|report| outgrown(context, &report))
+    {
         item.status = "skipped";
         return Ok(());
     }
@@ -761,8 +798,8 @@ fn carry_inner(
     }
 
     let (derived, soft_binding) = match (&context.mode, context.watermark) {
-        (Mode::Hosted { base, key, .. }, true) => {
-            let (marked, binding) = embed_watermark(base, key, &converted, derived_mime)?;
+        (Mode::Hosted(api), true) => {
+            let (marked, binding) = embed_watermark(context, api, &converted, derived_mime)?;
             item.watermark_id = Some(binding.value.clone());
             (marked, Some(binding))
         }
@@ -828,29 +865,14 @@ fn sign_pair(
     options: &CarryOptions,
     item: &mut Item,
 ) -> Result<CarryOutcome, Failure> {
-    match &context.mode {
-        Mode::Hosted { base, key, project } => match hosted(
-            context,
-            Endpoint {
-                base,
-                key,
-                project: project.as_deref(),
-            },
-            pair,
-            options,
-            item,
-        ) {
-            Ok(done) => Ok(done),
-            Err(Hosted::Fallback(reason)) => {
-                item.signer_warnings.push(format!(
-                    "hosted signing unavailable ({reason}); signed with a local key. {SIGNER_HINT}"
-                ));
-                local(context, pair, options, item)
-            }
-            Err(Hosted::Failure(failure)) => Err(failure),
-        },
-        _ => local(context, pair, options, item),
+    if let Mode::Hosted(api) = &context.mode {
+        return hosted(context, api, pair, options, item);
     }
+
+    let (signer, mode) = local_signer(context)?;
+    let outcome = pair.carry(signer.as_ref(), options)?;
+    item.signer_mode = Some(mode);
+    Ok(outcome)
 }
 
 struct Pair<'a> {
@@ -877,18 +899,6 @@ impl Pair<'_> {
     }
 }
 
-fn local(
-    context: &Run<'_>,
-    pair: &Pair<'_>,
-    options: &CarryOptions,
-    item: &mut Item,
-) -> Result<CarryOutcome, Failure> {
-    let (signer, mode) = local_signer(context)?;
-    let outcome = pair.carry(signer.as_ref(), options)?;
-    item.signer_mode = Some(mode);
-    Ok(outcome)
-}
-
 type BoxedSigner = Box<dyn c2pa_check_core::c2pa::Signer + Send + Sync>;
 
 fn local_signer(context: &Run<'_>) -> Result<(BoxedSigner, &'static str), Failure> {
@@ -907,8 +917,10 @@ fn local_identity_signer(context: &Run<'_>) -> Result<BoxedSigner, Failure> {
         Some(identity) => identity,
         None => {
             let (identity, note) = load_or_create_identity(identity_dir().as_deref())?;
-            if let Ok(mut pending) = context.identity_note.lock() {
-                *pending = Some(note);
+            if matches!(context.mode, Mode::Local { chosen: false }) {
+                if let Ok(mut pending) = context.identity_note.lock() {
+                    *pending = Some(note);
+                }
             }
             identity
         }
@@ -999,72 +1011,52 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     written
 }
 
-enum Hosted {
-    Fallback(String),
-    Failure(Failure),
-}
-
-impl From<Failure> for Hosted {
-    fn from(failure: Failure) -> Self {
-        Self::Failure(failure)
-    }
+#[derive(Clone)]
+struct HostedSigner {
+    chain: Vec<Vec<u8>>,
+    name: Option<String>,
+    project: Option<String>,
 }
 
 fn hosted(
     context: &Run<'_>,
-    endpoint: Endpoint<'_>,
+    api: &Api,
     pair: &Pair<'_>,
     options: &CarryOptions,
     item: &mut Item,
-) -> Result<CarryOutcome, Hosted> {
-    let (chain, signer_name, project) = certificate(context, endpoint)?;
-    let endpoint = Endpoint {
-        project: project.as_deref(),
-        ..endpoint
-    };
-
-    let placeholder = carry::new_placeholder().map_err(|e| Hosted::Failure(e.into()))?;
-    let signer = DeferredSigner::new(chain, placeholder);
-    let outcome = pair
-        .carry(&signer, options)
-        .map_err(|e| Hosted::Failure(e.into()))?;
+) -> Result<CarryOutcome, Failure> {
+    let organization = hosted_signer(context, api)?;
+    let signer = DeferredSigner::new(organization.chain.clone(), carry::new_placeholder()?);
+    let outcome = pair.carry(&signer, options)?;
     let pending = Pending {
         source: Some((pair.source, pair.source_mime)),
         bytes: &outcome.bytes,
         mime: pair.derived_mime,
-        signer_name,
+        organization,
         watermark_id: options.soft_binding.as_ref().map(|b| b.value.as_str()),
     };
-    let bytes = countersign(endpoint, &signer, &pending, item)?;
+    let bytes = countersign(context, api, &signer, &pending, item)?;
 
     Ok(CarryOutcome { bytes, ..outcome })
 }
 
 fn hosted_compose(
     context: &Run<'_>,
-    endpoint: Endpoint<'_>,
+    api: &Api,
     work: &Composite<'_>,
     item: &mut Item,
-) -> Result<ComposeOutcome, Hosted> {
-    let (chain, signer_name, project) = certificate(context, endpoint)?;
-    let endpoint = Endpoint {
-        project: project.as_deref(),
-        ..endpoint
-    };
-
-    let placeholder = carry::new_placeholder().map_err(|e| Hosted::Failure(e.into()))?;
-    let signer = DeferredSigner::new(chain, placeholder);
-    let outcome = work
-        .compose(&signer)
-        .map_err(|e| Hosted::Failure(e.into()))?;
+) -> Result<ComposeOutcome, Failure> {
+    let organization = hosted_signer(context, api)?;
+    let signer = DeferredSigner::new(organization.chain.clone(), carry::new_placeholder()?);
+    let outcome = work.compose(&signer)?;
     let pending = Pending {
         source: None,
         bytes: &outcome.bytes,
         mime: work.output_mime,
-        signer_name,
+        organization,
         watermark_id: None,
     };
-    let bytes = countersign(endpoint, &signer, &pending, item)?;
+    let bytes = countersign(context, api, &signer, &pending, item)?;
 
     Ok(ComposeOutcome { bytes, ..outcome })
 }
@@ -1073,23 +1065,22 @@ struct Pending<'a> {
     source: Option<(&'a [u8], &'a str)>,
     bytes: &'a [u8],
     mime: &'a str,
-    signer_name: Option<String>,
+    organization: HostedSigner,
     watermark_id: Option<&'a str>,
 }
 
 fn countersign(
-    endpoint: Endpoint<'_>,
+    context: &Run<'_>,
+    api: &Api,
     signer: &DeferredSigner,
     pending: &Pending<'_>,
     item: &mut Item,
-) -> Result<Vec<u8>, Hosted> {
-    let tbs = signer.take_tbs().ok_or_else(|| {
-        Hosted::Failure(Failure::Error(anyhow!(
-            "the manifest was built without a signature request"
-        )))
-    })?;
+) -> Result<Vec<u8>, Failure> {
+    let tbs = signer
+        .take_tbs()
+        .ok_or_else(|| anyhow!("the manifest was built without a signature request"))?;
 
-    let boundary = boundary().map_err(|e| Hosted::Failure(Failure::Error(e)))?;
+    let boundary = boundary()?;
     let source_len = pending.source.map_or(0, |(bytes, _)| bytes.len());
     let mut body = Vec::with_capacity(source_len + pending.bytes.len() + tbs.len() + 1024);
     if let Some((source, mime)) = pending.source {
@@ -1122,7 +1113,7 @@ fn countersign(
         None,
         hex::encode(signer.placeholder()).as_bytes(),
     );
-    if let Some(project) = endpoint.project {
+    if let Some(project) = &pending.organization.project {
         part(&mut body, &boundary, "project_id", None, project.as_bytes());
     }
     if let Some(id) = pending.watermark_id {
@@ -1130,23 +1121,24 @@ fn countersign(
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
-    let response = call(
-        &format!("{}/sign", endpoint.base.trim_end_matches('/')),
-        endpoint.key,
-        &format!("multipart/form-data; boundary={boundary}"),
-        &body,
-    )?;
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    let refuses_every_file =
+        |reason: &Unavailable| pending.source.is_some() || reason.code != CODE_SIGNING_DISABLED;
+    let response = reach(context, refuses_every_file, || {
+        api.upload("/sign", &[("Content-Type", &content_type)], &body)
+    })?
+    .json();
 
     let signature = response
         .get("signature")
         .and_then(Value::as_str)
         .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
         .filter(|s| s.len() == PLACEHOLDER_LEN)
-        .ok_or_else(|| Hosted::Fallback("the signing response had no signature".into()))?;
+        .ok_or_else(|| anyhow!("the signing response had no signature"))?;
     let bytes = carry::patch_placeholder(pending.bytes, signer.placeholder(), &signature)
-        .map_err(|e| Hosted::Failure(Failure::Error(anyhow!(e))))?;
+        .map_err(|e| anyhow!(e))?;
 
-    item.signer_mode = Some("hosted");
+    item.signer_mode = Some(MODE_HOSTED);
     item.carry_id = response
         .get("carry_id")
         .and_then(Value::as_str)
@@ -1156,43 +1148,52 @@ fn countersign(
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
         .map(str::to_string)
-        .or_else(|| pending.signer_name.clone());
+        .or_else(|| pending.organization.name.clone());
 
     Ok(bytes)
 }
 
-type Certificate = (Vec<Vec<u8>>, Option<String>, Option<String>);
-
-fn resolved_project(endpoint: Endpoint<'_>) -> Result<Option<String>, Hosted> {
-    let api = Api::new(endpoint.base.to_string(), endpoint.key.to_string())
-        .with_project(endpoint.project.map(str::to_string));
-
-    match api.project_id() {
-        Ok(id) => Ok(id.map(str::to_string)),
-        Err(err) if err.code.is_empty() => Err(Hosted::Fallback(format!("project: {err}"))),
-        Err(err) => Err(Hosted::Fallback(err.code)),
+fn reach<T>(
+    context: &Run<'_>,
+    ends_the_run: impl FnOnce(&Unavailable) -> bool,
+    request: impl FnOnce() -> Result<T, ApiError>,
+) -> Result<T, Failure> {
+    if let Some(reason) = context.unavailable.get() {
+        return Err(Failure::Unavailable(reason.clone()));
     }
+
+    request().map_err(|err| {
+        let failure = Failure::from(err);
+        if let Failure::Unavailable(reason) = &failure {
+            if ends_the_run(reason) {
+                let _ = context.unavailable.set(reason.clone());
+            }
+        }
+        failure
+    })
 }
 
-fn certificate(context: &Run<'_>, endpoint: Endpoint<'_>) -> Result<Certificate, Hosted> {
+fn hosted_signer(context: &Run<'_>, api: &Api) -> Result<HostedSigner, Failure> {
     let mut cached = context
-        .chain
+        .hosted
         .lock()
-        .map_err(|_| Hosted::Fallback("certificate cache lock poisoned".into()))?;
-    if let Some(chain) = cached.as_ref() {
-        return Ok(chain.clone());
+        .map_err(|_| anyhow!("hosted signer lock poisoned"))?;
+    if let Some(signer) = cached.as_ref() {
+        return Ok(signer.clone());
     }
 
-    let project = resolved_project(endpoint)?;
-    let request = match &project {
-        Some(id) => serde_json::json!({ "project_id": id }),
-        None => serde_json::json!({}),
-    };
-    let response = call(
-        &format!("{}/sign/certificate", endpoint.base.trim_end_matches('/')),
-        endpoint.key,
-        "application/json",
-        request.to_string().as_bytes(),
+    let (project, response) = reach(
+        context,
+        |_| true,
+        || {
+            let project = api.project_id()?.map(str::to_string);
+            let response = api.call(
+                "POST",
+                "/sign/certificate",
+                Some(&api.scoped(serde_json::json!({}))?),
+            )?;
+            Ok((project, response))
+        },
     )?;
     let pems: Vec<&str> = response
         .get("certificate_chain")
@@ -1200,14 +1201,20 @@ fn certificate(context: &Run<'_>, endpoint: Endpoint<'_>) -> Result<Certificate,
         .map(|items| items.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let chain = carry::pem_chain_to_der(&pems.concat())
-        .map_err(|_| Hosted::Fallback("the certificate response had no chain".into()))?;
+        .map_err(|_| anyhow!("the certificate response had no chain"))?;
     let name = response
         .get("signer_name")
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
         .map(str::to_string);
-    *cached = Some((chain.clone(), name.clone(), project.clone()));
-    Ok((chain, name, project))
+
+    Ok(cached
+        .insert(HostedSigner {
+            chain,
+            name,
+            project,
+        })
+        .clone())
 }
 
 fn part(body: &mut Vec<u8>, boundary: &str, name: &str, file: Option<(&str, &str)>, bytes: &[u8]) {
@@ -1232,11 +1239,10 @@ fn boundary() -> anyhow::Result<String> {
 }
 
 const WATERMARK_MEDIA: [&str; 3] = ["image/jpeg", "image/png", "image/webp"];
-const MAX_WATERMARKED_BYTES: u64 = 64 << 20;
 
 fn embed_watermark(
-    base: &str,
-    key: &str,
+    context: &Run<'_>,
+    api: &Api,
     image: &[u8],
     mime: &str,
 ) -> Result<(Vec<u8>, carry::SoftBinding), Failure> {
@@ -1247,60 +1253,29 @@ fn embed_watermark(
         ));
     }
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut response = agent
-        .post(&format!("{}/assets/watermark", base.trim_end_matches('/')))
-        .header("Authorization", &format!("Bearer {key}"))
-        .header("Content-Type", "application/octet-stream")
-        .header("X-Media-Type", mime)
-        .header(
-            "User-Agent",
-            &format!("c2pa-check/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .send(image)
-        .map_err(|err| Failure::Error(anyhow!("watermark: {}", network_reason(&err))))?;
-
-    let status = response.status().as_u16();
+    let reply = reach(
+        context,
+        |_| true,
+        || {
+            api.upload(
+                "/assets/watermark",
+                &[
+                    ("Content-Type", "application/octet-stream"),
+                    ("X-Media-Type", mime),
+                ],
+                image,
+            )
+        },
+    )?;
     let header = |name: &str| {
-        response
-            .headers()
-            .get(name)
-            .and_then(|v| v.to_str().ok())
+        reply
+            .header(name)
+            .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
-    let (id, algorithm) = (header("x-watermark-id"), header("x-watermark-algorithm"));
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_WATERMARKED_BYTES)
-        .read_to_vec()
-        .map_err(|err| Failure::Error(anyhow!("watermark: {err}")))?;
-    if !(200..300).contains(&status) {
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        let code = value
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .unwrap_or("watermark_failed");
-        return Err(Failure::Error(anyhow!(
-            "watermark: c2pa.design answered {status} ({code})"
-        )));
-    }
-
-    match (id, algorithm) {
-        (Some(id), Some(algorithm))
-            if !bytes.is_empty() && !id.is_empty() && !algorithm.is_empty() =>
-        {
-            Ok((
-                bytes,
-                carry::SoftBinding {
-                    algorithm,
-                    value: id,
-                },
-            ))
+    match (header("x-watermark-id"), header("x-watermark-algorithm")) {
+        (Some(value), Some(algorithm)) if !reply.body.is_empty() => {
+            Ok((reply.body, carry::SoftBinding { algorithm, value }))
         }
         _ => Err(Failure::Error(anyhow!(
             "watermark: the response had no identifier"
@@ -1308,95 +1283,13 @@ fn embed_watermark(
     }
 }
 
-fn call(url: &str, key: &str, content_type: &str, body: &[u8]) -> Result<Value, Hosted> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .http_status_as_error(false)
-        .build()
-        .into();
+type PemFile = (String, Option<PathBuf>);
 
-    let mut last = String::new();
-    for attempt in 0..2 {
-        if attempt > 0 {
-            std::thread::sleep(jitter());
-        }
-        let sent = agent
-            .post(url)
-            .header("Authorization", &format!("Bearer {key}"))
-            .header("Content-Type", content_type)
-            .header(
-                "User-Agent",
-                &format!("c2pa-check/{}", env!("CARGO_PKG_VERSION")),
-            )
-            .send(body);
-        let mut response = match sent {
-            Ok(response) => response,
-            Err(err) => {
-                last = network_reason(&err);
-                continue;
-            }
-        };
-        let status = response.status().as_u16();
-        let bytes = response.body_mut().read_to_vec().unwrap_or_default();
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        if (200..300).contains(&status) {
-            return Ok(value);
-        }
-        let code = value
-            .pointer("/error/code")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        if code == "carry_rejected" {
-            let rule = value
-                .pointer("/error/details/rule")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            let message = value
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("c2pa.design refused to sign this carry")
-                .to_string();
-            return Err(Hosted::Failure(Failure::Refused(rule, message)));
-        }
-        if status >= 500 {
-            last = format!("HTTP {status}");
-            continue;
-        }
-        if status == 401 || status == 403 || FALLBACK_CODES.contains(&code.as_str()) {
-            return Err(Hosted::Fallback(if code.is_empty() {
-                format!("HTTP {status}")
-            } else {
-                code
-            }));
-        }
-        return Err(Hosted::Failure(Failure::Error(anyhow!(
-            "c2pa.design answered HTTP {status} {code}"
-        ))));
-    }
-    Err(Hosted::Fallback(last))
-}
-
-fn network_reason(err: &ureq::Error) -> String {
-    match err {
-        ureq::Error::Timeout(_) => "timeout".into(),
-        other => format!("network: {other}"),
-    }
-}
-
-fn jitter() -> Duration {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or_default();
-    Duration::from_millis(200 + u64::from(nanos % 500))
-}
-
-fn pem_from_env(name: &str) -> anyhow::Result<Option<(String, Option<PathBuf>)>> {
+fn pem_from_env(name: &str) -> anyhow::Result<Option<PemFile>> {
     if let Some(path) = env::value(&format!("{name}_FILE")) {
         let path = PathBuf::from(path);
         let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("{name}_FILE {}", path.display()))?;
+            .with_context(|| format!("cannot read {name}_FILE {}", path.display()))?;
         return Ok(Some((text, Some(path))));
     }
     match env::value(name) {
@@ -1404,50 +1297,73 @@ fn pem_from_env(name: &str) -> anyhow::Result<Option<(String, Option<PathBuf>)>>
         Some(path) => {
             let path = PathBuf::from(path);
             let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("{name} {}", path.display()))?;
+                .with_context(|| format!("cannot read {name} {}", path.display()))?;
             Ok(Some((text, Some(path))))
         }
         None => Ok(None),
     }
 }
 
-fn mode_from_env(project: Option<String>) -> (Mode, Vec<String>) {
-    let mut warnings = Vec::new();
-    match (
-        pem_from_env("C2PA_SIGN_CERT"),
-        pem_from_env("C2PA_SIGN_KEY"),
-    ) {
-        (Ok(Some((chain, _))), Ok(Some((key, key_path)))) => {
-            if let Some(path) = key_path {
-                if loose_permissions(&path) {
-                    warnings.push(format!(
-                        "{} is readable by other users; chmod 600 it",
-                        path.display()
-                    ));
-                }
+fn own_certificate() -> anyhow::Result<Option<Certificate>> {
+    paired(
+        pem_from_env("C2PA_SIGN_CERT")?,
+        pem_from_env("C2PA_SIGN_KEY")?,
+    )
+}
+
+fn paired(cert: Option<PemFile>, key: Option<PemFile>) -> anyhow::Result<Option<Certificate>> {
+    match (cert, key) {
+        (Some((chain, _)), Some((key, key_path))) => Ok(Some(Certificate {
+            chain,
+            key,
+            key_path,
+        })),
+        (None, None) => Ok(None),
+        _ => anyhow::bail!("C2PA_SIGN_CERT and C2PA_SIGN_KEY must both be set"),
+    }
+}
+
+fn choose(
+    choice: SignerChoice,
+    offline: bool,
+    own: impl FnOnce() -> anyhow::Result<Option<Certificate>>,
+    api: impl FnOnce() -> Option<Api>,
+) -> anyhow::Result<Mode> {
+    if matches!(choice, SignerChoice::Auto | SignerChoice::Own) {
+        if let Some(Certificate {
+            chain,
+            key,
+            key_path,
+        }) = own()?
+        {
+            if let Some(path) = key_path.filter(|path| loose_permissions(path)) {
+                eprintln!(
+                    "warning: {} is readable by other users; chmod 600 it",
+                    path.display()
+                );
             }
-            return (Mode::Own { chain, key }, warnings);
+            return Ok(Mode::Own { chain, key });
         }
-        (Ok(Some(_)), Ok(None)) | (Ok(None), Ok(Some(_))) => {
-            warnings
-                .push("C2PA_SIGN_CERT and C2PA_SIGN_KEY must both be set; ignoring them".into());
+        if choice == SignerChoice::Own {
+            anyhow::bail!("--signer own needs C2PA_SIGN_CERT and C2PA_SIGN_KEY");
         }
-        (Err(err), _) | (_, Err(err)) => {
-            warnings.push(format!("{err:#}; ignoring the signing certificate"))
-        }
-        _ => {}
     }
-    if let Some(key) = env::api_key() {
-        return (
-            Mode::Hosted {
-                base: env::api_base(),
-                key,
-                project,
-            },
-            warnings,
-        );
+    if choice != SignerChoice::Local {
+        match api() {
+            Some(_) if offline => anyhow::bail!(
+                "hosted signing sends files to c2pa.design, which --offline rules out; pass --signer local to sign on this machine"
+            ),
+            Some(api) => return Ok(Mode::Hosted(api)),
+            None if choice == SignerChoice::Hosted => {
+                anyhow::bail!("--signer hosted needs C2PA_API_KEY, which is not set")
+            }
+            None => {}
+        }
     }
-    (Mode::Local, warnings)
+
+    Ok(Mode::Local {
+        chosen: choice == SignerChoice::Local,
+    })
 }
 
 fn loose_permissions(path: &Path) -> bool {
@@ -1480,7 +1396,9 @@ pub fn keygen(args: KeygenArgs) -> anyhow::Result<u8> {
     println!("Store both as CI secrets named C2PA_SIGN_CERT and C2PA_SIGN_KEY, then:");
     println!();
     println!("  GitHub Actions:");
-    println!("    - run: npx -y c2pa-check carry --from src/hero.png --to public/hero.webp");
+    println!(
+        "    - run: npx -y c2pa-check carry --from src/hero.png --to public/hero.webp --signer own"
+    );
     println!("      env:");
     println!("        C2PA_SIGN_CERT: ${{{{ secrets.C2PA_SIGN_CERT }}}}");
     println!("        C2PA_SIGN_KEY: ${{{{ secrets.C2PA_SIGN_KEY }}}}");
@@ -1488,7 +1406,9 @@ pub fn keygen(args: KeygenArgs) -> anyhow::Result<u8> {
     println!("  Docker (the key never enters an image layer):");
     println!("    RUN --mount=type=secret,id=c2pa_cert,env=C2PA_SIGN_CERT \\");
     println!("        --mount=type=secret,id=c2pa_key,env=C2PA_SIGN_KEY \\");
-    println!("        npx -y c2pa-check carry --from src/hero.png --to public/hero.webp");
+    println!(
+        "        npx -y c2pa-check carry --from src/hero.png --to public/hero.webp --signer own"
+    );
     println!(
         "    docker build --secret id=c2pa_cert,src=cert.pem --secret id=c2pa_key,src=key.pem ."
     );
@@ -1529,6 +1449,19 @@ mod tests {
             exit_code(&[item("refused"), item("error")], false),
             EXIT_ERROR
         );
+    }
+
+    #[test]
+    fn a_signer_that_is_unavailable_has_its_own_exit_code() {
+        assert_eq!(
+            exit_code(&[item("refused"), item("unavailable")], false),
+            EXIT_UNAVAILABLE
+        );
+        assert_eq!(
+            exit_code(&[item("error"), item("unavailable")], false),
+            EXIT_ERROR
+        );
+        assert_eq!(EXIT_UNAVAILABLE, 4);
     }
 
     #[test]
@@ -1688,74 +1621,138 @@ mod tests {
         assert_eq!(a.len(), "c2pa-check-".len() + 2 * BOUNDARY_BYTES);
     }
 
-    fn outcome_of(result: Result<Value, Hosted>) -> String {
-        match result {
-            Ok(value) => format!("ok {value}"),
-            Err(Hosted::Fallback(reason)) => format!("fallback {reason}"),
-            Err(Hosted::Failure(Failure::Refused(rule, message))) => {
+    fn test_api(base: String) -> Api {
+        Api::new(base, "c2pa_live_key".into())
+            .without_waiting()
+            .with_project_id(None)
+    }
+
+    fn failure_of(status: u16, body: &'static str) -> String {
+        let (base, server) = serve(1, move |_| (status, body.to_string()));
+        let failure = test_api(base).upload("/sign", &[], b"{}").err();
+        server.join().unwrap();
+
+        match failure.map(Failure::from) {
+            None => "signed".into(),
+            Some(Failure::Refused(rule, message)) => {
                 format!("refused {} {message}", rule.unwrap_or_default())
             }
-            Err(Hosted::Failure(Failure::Error(err))) => format!("error {err}"),
+            Some(Failure::Unavailable(reason)) => format!("unavailable {}", reason.code),
+            Some(Failure::Error(err)) => format!("error {err}"),
         }
     }
 
     #[test]
-    fn api_answers_map_to_success_fallback_refusal_or_error() {
+    fn an_answer_is_a_signature_a_refusal_of_the_file_or_an_unavailable_signer() {
         let cases = [
-            (1, 200, r#"{"ok":true}"#, r#"ok {"ok":true}"#),
-            (1, 401, "", "fallback HTTP 401"),
+            (200, r#"{"ok":true}"#, "signed"),
+            (401, "", "unavailable http_401"),
             (
-                1,
-                429,
-                r#"{"error":{"code":"rate_limited"}}"#,
-                "fallback rate_limited",
+                401,
+                r#"{"error":{"code":"unauthorized"}}"#,
+                "unavailable unauthorized",
             ),
             (
-                1,
+                402,
+                r#"{"error":{"code":"usage_limit_exceeded","retryable":false}}"#,
+                "unavailable usage_limit_exceeded",
+            ),
+            (
+                403,
+                r#"{"error":{"code":"forbidden"}}"#,
+                "unavailable forbidden",
+            ),
+            (
+                409,
+                r#"{"error":{"code":"project_archived"}}"#,
+                "unavailable project_archived",
+            ),
+            (
                 422,
                 r#"{"error":{"code":"carry_rejected","message":"not the same picture","details":{"rule":"different_picture"}}}"#,
                 "refused different_picture not the same picture",
             ),
             (
-                1,
                 400,
-                r#"{"error":{"code":"bad_request"}}"#,
-                "error c2pa.design answered HTTP 400 bad_request",
+                r#"{"error":{"code":"invalid_request","message":"bad"}}"#,
+                "error c2pa.design answered HTTP 400 invalid_request: bad",
             ),
-            (2, 503, "{}", "fallback HTTP 503"),
         ];
 
-        for (requests, status, body, expected) in cases {
-            let answer = body.to_string();
-            let (base, server) = serve(requests, move |_| (status, answer.clone()));
+        for (status, body, expected) in cases {
+            assert_eq!(failure_of(status, body), expected);
+        }
+    }
 
-            let got = outcome_of(call(
-                &format!("{base}/sign"),
-                "key",
-                "application/json",
-                b"{}",
-            ));
-            let paths = server.join().unwrap();
+    fn own() -> anyhow::Result<Option<Certificate>> {
+        Ok(Some(Certificate {
+            chain: "chain".into(),
+            key: "key".into(),
+            key_path: None,
+        }))
+    }
 
-            assert_eq!(got, expected);
-            assert_eq!(paths.len(), requests);
+    fn chosen(
+        choice: SignerChoice,
+        offline: bool,
+        certificate: fn() -> anyhow::Result<Option<Certificate>>,
+        has_key: bool,
+    ) -> String {
+        let api = || has_key.then(|| test_api("http://127.0.0.1:9/v1".into()));
+        match choose(choice, offline, certificate, api) {
+            Ok(Mode::Own { .. }) => "own".into(),
+            Ok(Mode::Hosted(_)) => "hosted".into(),
+            Ok(Mode::Local { chosen: true }) => "local, chosen".into(),
+            Ok(Mode::Local { chosen: false }) => "local".into(),
+            Err(err) => format!("error: {err}"),
         }
     }
 
     #[test]
-    fn an_unreachable_api_falls_back() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
+    fn auto_takes_the_first_configured_signer() {
+        assert_eq!(chosen(SignerChoice::Auto, false, own, true), "own");
+        assert_eq!(
+            chosen(SignerChoice::Auto, false, || Ok(None), true),
+            "hosted"
+        );
+        assert_eq!(
+            chosen(SignerChoice::Auto, false, || Ok(None), false),
+            "local"
+        );
+    }
 
-        let got = outcome_of(call(
-            &format!("http://{address}/v1/sign"),
-            "key",
-            "application/json",
-            b"{}",
-        ));
+    #[test]
+    fn a_named_signer_is_that_signer_or_an_error() {
+        assert_eq!(chosen(SignerChoice::Own, false, own, true), "own");
+        assert_eq!(chosen(SignerChoice::Hosted, false, own, true), "hosted");
+        assert_eq!(
+            chosen(SignerChoice::Local, true, own, true),
+            "local, chosen"
+        );
+        assert!(chosen(SignerChoice::Own, false, || Ok(None), true).starts_with("error: --signer"));
+        assert!(chosen(SignerChoice::Hosted, false, own, false).starts_with("error: --signer"));
+    }
 
-        assert!(got.starts_with("fallback network"), "{got}");
+    #[test]
+    fn a_broken_certificate_setting_is_never_replaced_by_another_signer() {
+        let broken = || Err(anyhow!("C2PA_SIGN_CERT and C2PA_SIGN_KEY must both be set"));
+
+        assert!(chosen(SignerChoice::Auto, false, broken, true).starts_with("error"));
+        assert_eq!(chosen(SignerChoice::Hosted, false, broken, true), "hosted");
+        assert!(paired(Some(("chain".into(), None)), None).is_err());
+        assert!(paired(None, Some(("key".into(), None))).is_err());
+        assert!(paired(None, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn offline_never_sends_a_file_to_be_signed() {
+        assert!(chosen(SignerChoice::Auto, true, || Ok(None), true).contains("--offline"));
+        assert!(chosen(SignerChoice::Hosted, true, || Ok(None), true).contains("--offline"));
+        assert_eq!(chosen(SignerChoice::Auto, true, own, true), "own");
+        assert_eq!(
+            chosen(SignerChoice::Auto, true, || Ok(None), false),
+            "local"
+        );
     }
 
     fn picture() -> image::DynamicImage {
@@ -1841,19 +1838,15 @@ mod tests {
         .unwrap();
         let context = Run {
             verifier: &verifier,
-            mode: Mode::Hosted {
-                base,
-                key: "c2pa_test_key".into(),
-                project: None,
-            },
+            mode: Mode::Hosted(test_api(base)),
             tsa: None,
             force: false,
             edited: false,
             watermark: false,
             local: Mutex::new(None),
             identity_note: Mutex::new(None),
-            chain: Mutex::new(None),
-            warnings: Vec::new(),
+            hosted: Mutex::new(None),
+            unavailable: OnceLock::new(),
         };
 
         let item = carry_one(
@@ -1905,10 +1898,10 @@ mod tests {
             .unwrap();
         }
         let verifier = no_trust_verifier();
-        let mut context = hosted_context(&verifier, base);
-        if let Mode::Hosted { project, .. } = &mut context.mode {
-            *project = Some("Storefront".into());
-        }
+        let context = Run {
+            mode: Mode::Hosted(test_api(base).with_project(Some("Storefront".into()))),
+            ..own_context(&verifier)
+        };
 
         let items: Vec<Item> = ["a", "b"]
             .iter()
@@ -2177,8 +2170,7 @@ mod tests {
         )
         .unwrap();
         let verifier = no_trust_verifier();
-        let mut context = editing(hosted_context(&verifier, unreachable_base()));
-        context.local = Mutex::new(Some(carry::generate_identity("local").unwrap()));
+        let context = editing(hosted_context(&verifier, unreachable_base()));
 
         let item = carry_one(
             &context,
@@ -2195,31 +2187,6 @@ mod tests {
         assert_eq!(items[0].rule.as_deref(), Some("source_unsigned"));
         assert!(items[0].warnings.is_empty(), "{:?}", items[0].warnings);
         assert_eq!(exit_code(&items, false), EXIT_REFUSED);
-    }
-
-    #[test]
-    fn an_edit_that_fell_back_to_the_local_key_says_so_once() {
-        let dir = edit_inputs("fallback-edit");
-        let verifier = no_trust_verifier();
-        let mut context = editing(hosted_context(&verifier, unreachable_base()));
-        context.local = Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap()));
-
-        let item = carry_one(
-            &context,
-            &dir.join("hero.png"),
-            &dir.join("hero.webp"),
-            &dir.join("out.webp"),
-        );
-        std::fs::remove_dir_all(&dir).ok();
-        let fallbacks = item
-            .warnings
-            .iter()
-            .filter(|w| w.starts_with("hosted signing unavailable"))
-            .count();
-
-        assert_eq!(item.status, "composed", "{:?}", item.message);
-        assert_eq!(item.signer_mode, Some("local"));
-        assert_eq!(fallbacks, 1, "{:?}", item.warnings);
     }
 
     #[test]
@@ -2419,7 +2386,7 @@ mod tests {
         .unwrap();
         let verifier = no_trust_verifier();
         let local = || Run {
-            mode: Mode::Local,
+            mode: Mode::Local { chosen: false },
             local: Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap())),
             identity_note: Mutex::new(None),
             ..own_context(&verifier)
@@ -2448,19 +2415,15 @@ mod tests {
     fn hosted_context<'a>(verifier: &'a Verifier, base: String) -> Run<'a> {
         Run {
             verifier,
-            mode: Mode::Hosted {
-                base,
-                key: "c2pa_test_key".into(),
-                project: None,
-            },
+            mode: Mode::Hosted(test_api(base)),
             tsa: None,
             force: false,
             edited: false,
             watermark: false,
             local: Mutex::new(None),
             identity_note: Mutex::new(None),
-            chain: Mutex::new(None),
-            warnings: Vec::new(),
+            hosted: Mutex::new(None),
+            unavailable: OnceLock::new(),
         }
     }
 
@@ -2523,18 +2486,24 @@ mod tests {
     }
 
     #[test]
-    fn a_composite_falls_back_to_the_local_key_when_hosted_signing_is_not_available() {
-        let (base, server) = serve(1, |_| {
+    fn a_composite_without_a_verified_domain_is_not_signed_and_does_not_end_the_run() {
+        let organization = carry::generate_identity("acme.example via c2pa.design").unwrap();
+        let (base, server) = serve(2, move |request| {
+            if request.path.ends_with("/sign/certificate") {
+                return (
+                    200,
+                    serde_json::json!({"certificate_chain": [organization.chain_pem]}).to_string(),
+                );
+            }
             (
                 403,
                 r#"{"error":{"code":"signing_disabled","message":"needs a verified domain","retryable":false}}"#
                     .to_string(),
             )
         });
-        let (dir, sources) = atlas_inputs("hosted-compose-fallback");
+        let (dir, sources) = atlas_inputs("hosted-compose-disabled");
         let verifier = no_trust_verifier();
-        let mut context = hosted_context(&verifier, base);
-        context.local = Mutex::new(Some(carry::generate_identity("local").unwrap()));
+        let context = hosted_context(&verifier, base);
 
         let item = compose_one(
             &context,
@@ -2543,15 +2512,14 @@ mod tests {
             &dir.join("signed.webp"),
         );
         server.join().unwrap();
+        let written = dir.join("signed.webp").exists();
         std::fs::remove_dir_all(&dir).ok();
 
-        assert_eq!(item.status, "composed", "{:?}", item.message);
-        assert_eq!(item.signer_mode, Some("local"));
-        assert!(
-            item.warnings.iter().any(|w| w.contains("signing_disabled")),
-            "{:?}",
-            item.warnings
-        );
+        assert!(!written);
+        assert_eq!(item.status, "unavailable");
+        assert_eq!(item.code.as_deref(), Some("signing_disabled"));
+        assert!(item.message.unwrap().contains("needs a verified domain"));
+        assert!(context.unavailable.get().is_none());
     }
 
     #[test]
@@ -2655,8 +2623,8 @@ mod tests {
             watermark: false,
             local: Mutex::new(None),
             identity_note: Mutex::new(None),
-            chain: Mutex::new(None),
-            warnings: Vec::new(),
+            hosted: Mutex::new(None),
+            unavailable: OnceLock::new(),
         }
     }
 
@@ -2707,17 +2675,14 @@ mod tests {
         assert_eq!(EXIT_REFUSED, 5);
     }
 
-    const INPUT_WARNING: &str = "C2PA_SIGN_CERT and C2PA_SIGN_KEY must both be set; ignoring them";
-
     #[test]
     fn a_refusal_with_the_local_key_reports_no_signer_warning() {
         let dir = edit_inputs("refused-local");
         let verifier = no_trust_verifier();
         let context = Run {
-            mode: Mode::Local,
+            mode: Mode::Local { chosen: false },
             local: Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap())),
             identity_note: Mutex::new(None),
-            warnings: vec![INPUT_WARNING.into()],
             ..own_context(&verifier)
         };
 
@@ -2731,12 +2696,78 @@ mod tests {
 
         assert_eq!(item.status, "refused");
         assert_eq!(item.rule.as_deref(), Some("different_picture"));
-        assert_eq!(item.warnings, [INPUT_WARNING]);
+        assert!(item.warnings.is_empty(), "{:?}", item.warnings);
     }
 
     #[test]
-    fn a_carry_that_fell_back_to_the_local_key_says_so() {
-        let dir = scratch("fallback-carried");
+    fn a_rejected_key_signs_nothing_and_is_asked_about_once_for_a_whole_folder() {
+        let (base, server) = serve(1, |_| {
+            (
+                401,
+                r#"{"error":{"code":"unauthorized","message":"unknown key","retryable":false}}"#
+                    .to_string(),
+            )
+        });
+        let dir = scratch("rejected-key");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        let generator = carry::generate_identity("Test Generator").unwrap();
+        let webp = encoded(&picture(), image::ImageFormat::WebP);
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.join(format!("src/{name}.png")), signed_png(&generator)).unwrap();
+            std::fs::write(dir.join(format!("out/{name}.webp")), &webp).unwrap();
+        }
+        let verifier = no_trust_verifier();
+
+        let items = batch(
+            &hosted_context(&verifier, base),
+            &dir.join("src"),
+            &[format!("{}/out/*.webp", dir.display())],
+        )
+        .unwrap();
+        let paths = server.join().unwrap();
+        let untouched = ["a", "b", "c"]
+            .iter()
+            .all(|name| std::fs::read(dir.join(format!("out/{name}.webp"))).unwrap() == webp);
+        std::fs::remove_dir_all(&dir).ok();
+        let value: Value = serde_json::from_str(&json_document(&items).unwrap()).unwrap();
+
+        assert!(untouched);
+        assert_eq!(paths, ["/v1/sign/certificate"]);
+        assert_eq!(items.len(), 3);
+        for report in value.as_array().unwrap() {
+            assert_eq!(report["status"], "unavailable");
+            assert_eq!(report["code"], "unauthorized");
+            assert!(report["message"].as_str().unwrap().contains("unknown key"));
+            assert!(report.get("signer_mode").is_none());
+            assert!(report.get("output").is_none());
+        }
+        assert_eq!(exit_code(&items, false), EXIT_UNAVAILABLE);
+    }
+
+    #[test]
+    fn an_unreachable_signer_leaves_the_file_as_it_was() {
+        let dir = edit_inputs("unreachable");
+        let verifier = no_trust_verifier();
+        let before = std::fs::read(dir.join("hero.webp")).unwrap();
+
+        let item = carry_one(
+            &hosted_context(&verifier, unreachable_base()),
+            &dir.join("hero.png"),
+            &dir.join("hero.webp"),
+            &dir.join("hero.webp"),
+        );
+        let after = std::fs::read(dir.join("hero.webp")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(item.status, "unavailable");
+        assert_eq!(item.code.as_deref(), Some(CODE_UNREACHABLE));
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_file_signed_in_place_with_the_local_key_is_signed_again_by_the_configured_signer() {
+        let dir = scratch("in-place-upgrade");
         let generator = carry::generate_identity("Test Generator").unwrap();
         std::fs::write(dir.join("hero.png"), signed_png(&generator)).unwrap();
         std::fs::write(
@@ -2745,58 +2776,41 @@ mod tests {
         )
         .unwrap();
         let verifier = no_trust_verifier();
-        let mut context = hosted_context(&verifier, unreachable_base());
-        context.local = Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap()));
-        context.warnings = vec![INPUT_WARNING.into()];
+        let in_place = |context: &Run<'_>| {
+            carry_one(
+                context,
+                &dir.join("hero.png"),
+                &dir.join("hero.webp"),
+                &dir.join("hero.webp"),
+            )
+        };
+        let local = Run {
+            mode: Mode::Local { chosen: true },
+            local: Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap())),
+            ..own_context(&verifier)
+        };
 
-        let item = carry_one(
-            &context,
-            &dir.join("hero.png"),
-            &dir.join("hero.webp"),
-            &dir.join("out.webp"),
-        );
+        let first = in_place(&local);
+        let same_signer = in_place(&local);
+        let upgraded = in_place(&own_context(&verifier));
+        let settled = in_place(&own_context(&verifier));
+        let report = verifier
+            .verify(
+                &std::fs::read(dir.join("hero.webp")).unwrap(),
+                "image/webp",
+                &Options::default(),
+            )
+            .unwrap();
         std::fs::remove_dir_all(&dir).ok();
-        let items = [item];
-        let value: Value = serde_json::from_str(&json_document(&items).unwrap()).unwrap();
 
-        assert_eq!(items[0].status, "carried", "{:?}", items[0].message);
-        assert_eq!(items[0].signer_mode, Some("local"));
-        assert_eq!(items[0].warnings.len(), 2, "{:?}", items[0].warnings);
-        assert_eq!(items[0].warnings[0], INPUT_WARNING);
-        assert!(
-            items[0].warnings[1].starts_with("hosted signing unavailable (network"),
-            "{:?}",
-            items[0].warnings
-        );
-        assert_eq!(value["warnings"], serde_json::json!(items[0].warnings));
-        assert!(value.get("signer_warnings").is_none());
-    }
-
-    #[test]
-    fn a_hosted_fallback_that_ends_in_a_refusal_reports_no_signer_warning() {
-        let dir = edit_inputs("fallback-refused");
-        let verifier = no_trust_verifier();
-        let mut context = hosted_context(&verifier, unreachable_base());
-        context.local = Mutex::new(Some(carry::generate_identity(LOCAL_NAME).unwrap()));
-        context.warnings = vec![INPUT_WARNING.into()];
-
-        let item = carry_one(
-            &context,
-            &dir.join("hero.png"),
-            &dir.join("hero.webp"),
-            &dir.join("out.webp"),
-        );
-        let written = dir.join("out.webp").exists();
-        std::fs::remove_dir_all(&dir).ok();
-        let items = [item];
-        let value: Value = serde_json::from_str(&json_document(&items).unwrap()).unwrap();
-
-        assert!(!written);
-        assert_eq!(items[0].status, "refused");
-        assert_eq!(items[0].rule.as_deref(), Some("different_picture"));
-        assert_eq!(items[0].warnings, [INPUT_WARNING]);
-        assert_eq!(value["warnings"], serde_json::json!([INPUT_WARNING]));
-        assert!(value.get("signer_warnings").is_none());
+        assert_eq!(first.status, "carried", "{:?}", first.message);
+        assert!(first.warnings.is_empty(), "{:?}", first.warnings);
+        assert_eq!(same_signer.status, "skipped");
+        assert_eq!(upgraded.status, "carried", "{:?}", upgraded.message);
+        assert_eq!(upgraded.signer.as_deref(), Some("acme.example"));
+        assert_eq!(settled.status, "skipped");
+        assert_eq!(report.credential.status, CredentialStatus::ValidUntrusted);
+        assert_eq!(report.ingredients.len(), 1);
     }
 
     #[test]
@@ -2805,7 +2819,7 @@ mod tests {
         let verifier = no_trust_verifier();
         let run = |dir: Option<&Path>| {
             let context = Run {
-                mode: Mode::Local,
+                mode: Mode::Local { chosen: false },
                 ..own_context(&verifier)
             };
             let (_, note) = load_or_create_identity(dir).ok()?;
@@ -2971,11 +2985,26 @@ mod tests {
         assert_eq!(exit_code(&items, false), 5);
     }
 
+    fn watermarked(
+        base: &str,
+        image: &[u8],
+        mime: &str,
+    ) -> Result<(Vec<u8>, carry::SoftBinding), Failure> {
+        let verifier = no_trust_verifier();
+
+        embed_watermark(
+            &hosted_context(&verifier, base.into()),
+            &test_api(base.into()),
+            image,
+            mime,
+        )
+    }
+
     #[test]
     fn a_watermark_is_embedded_by_the_api_and_returned_as_a_soft_binding() {
         let (base, server) = crate::test_server::serve_raw(1, |request| {
             assert!(request.path.ends_with("/assets/watermark"));
-            assert_eq!(request.authorization, "Bearer c2pa_test_key");
+            assert_eq!(request.authorization, "Bearer c2pa_live_key");
             (
                 200,
                 "Content-Type: application/octet-stream\r\nX-Watermark-Id: 1abcdef012345678\r\nX-Watermark-Algorithm: com.adobe.trustmark.C\r\n".into(),
@@ -2983,8 +3012,7 @@ mod tests {
             )
         });
 
-        let Ok((bytes, binding)) = embed_watermark(&base, "c2pa_test_key", b"png", "image/png")
-        else {
+        let Ok((bytes, binding)) = watermarked(&base, b"png", "image/png") else {
             panic!("the watermark was not embedded");
         };
 
@@ -3012,8 +3040,8 @@ mod tests {
             }
         });
 
-        let refused = embed_watermark(&base, "k", b"refuse", "image/png");
-        let missing = embed_watermark(&base, "k", b"plain", "image/png");
+        let refused = watermarked(&base, b"refuse", "image/png");
+        let missing = watermarked(&base, b"plain", "image/png");
 
         assert!(failure_text(refused).contains("415"));
         assert!(failure_text(missing).contains("no identifier"));
@@ -3025,12 +3053,13 @@ mod tests {
             Ok(_) => panic!("the request should have failed"),
             Err(Failure::Refused(_, message)) => message,
             Err(Failure::Error(err)) => err.to_string(),
+            Err(Failure::Unavailable(reason)) => reason.message,
         }
     }
 
     #[test]
     fn a_type_that_cannot_carry_a_watermark_is_refused_before_any_request() {
-        let failure = embed_watermark("http://127.0.0.1:9", "k", b"gif", "image/gif");
+        let failure = watermarked("http://127.0.0.1:9", b"gif", "image/gif");
 
         assert!(
             matches!(failure, Err(Failure::Refused(Some(rule), _)) if rule == "watermark_unsupported")

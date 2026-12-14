@@ -2,6 +2,7 @@ pub struct Request {
     pub path: String,
     pub authorization: String,
     pub content_type: String,
+    pub framing: String,
     pub body: Vec<u8>,
 }
 
@@ -42,6 +43,11 @@ fn read_request(stream: &mut std::net::TcpStream) -> Request {
             .unwrap_or_default()
             .to_string(),
         content_type: header("content-type"),
+        framing: format!(
+            "{} {}",
+            header("content-length"),
+            header("transfer-encoding")
+        ),
         authorization: header("authorization"),
         body: raw[head_end..head_end + length].to_vec(),
     }

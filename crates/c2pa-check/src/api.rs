@@ -8,12 +8,49 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_ATTEMPTS: u32 = 5;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_CAP_MS: u64 = 30_000;
+const UPLOAD_BYTES_PER_SECOND: usize = 1 << 20;
+const MAX_RESPONSE_BYTES: u64 = 64 << 20;
 
 #[derive(Debug)]
 pub struct ApiError {
     pub status: u16,
     pub code: String,
-    detail: String,
+    pub detail: String,
+    pub rule: Option<String>,
+}
+
+impl ApiError {
+    fn new(status: u16, detail: String) -> Self {
+        Self {
+            status,
+            code: String::new(),
+            detail,
+            rule: None,
+        }
+    }
+}
+
+pub struct Reply {
+    pub body: Vec<u8>,
+    status: u16,
+    headers: ureq::http::HeaderMap,
+}
+
+impl Reply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    pub fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+
+    fn retry_after(&self) -> Option<Duration> {
+        self.header("retry-after")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+    }
 }
 
 impl std::fmt::Display for ApiError {
@@ -94,10 +131,8 @@ impl Api {
                     "/projects",
                     Some(&serde_json::json!({ "name": name })),
                 )?;
-                let id = project["id"].as_str().ok_or_else(|| ApiError {
-                    status: 200,
-                    code: String::new(),
-                    detail: format!("PUT /projects returned no id for {name}"),
+                let id = project["id"].as_str().ok_or_else(|| {
+                    ApiError::new(200, format!("PUT /projects returned no id for {name}"))
                 })?;
 
                 Some(id.to_string())
@@ -133,28 +168,46 @@ impl Api {
     }
 
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ApiError> {
-        let url = format!("{}{path}", self.base);
         let payload = body.map(|b| b.to_string());
+
+        self.request(
+            method,
+            path,
+            &[("Content-Type", "application/json")],
+            payload.as_deref().unwrap_or_default().as_bytes(),
+        )
+        .map(|reply| reply.json())
+    }
+
+    pub fn upload(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Reply, ApiError> {
+        self.request("POST", path, headers, body)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Reply, ApiError> {
         let mut attempt = 1;
 
         loop {
-            let (failure, wait) = match self.send(method, &url, payload.as_deref()) {
-                Ok((status, _, value)) if (200..300).contains(&status) => return Ok(value),
-                Ok((status, retry_after, value)) => {
-                    let (failure, retryable) = refusal(status, &value);
+            let (failure, wait) = match self.send(method, path, headers, body) {
+                Ok(reply) if (200..300).contains(&reply.status) => return Ok(reply),
+                Ok(reply) => {
+                    let (failure, retryable) = refusal(reply.status, &reply.json());
                     if !retryable {
                         return Err(failure);
                     }
-                    (failure, retry_after)
+                    (failure, reply.retry_after())
                 }
-                Err(reason) => (
-                    ApiError {
-                        status: 0,
-                        code: String::new(),
-                        detail: reason,
-                    },
-                    None,
-                ),
+                Err(reason) => (ApiError::new(0, reason), None),
             };
             if attempt >= MAX_ATTEMPTS {
                 return Err(failure);
@@ -170,54 +223,55 @@ impl Api {
     fn send(
         &self,
         method: &str,
-        url: &str,
-        payload: Option<&str>,
-    ) -> Result<(u16, Option<Duration>, Value), String> {
-        let authorization = if self.key.is_empty() {
-            String::new()
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<Reply, String> {
+        let timeout = TIMEOUT + Duration::from_secs((body.len() / UPLOAD_BYTES_PER_SECOND) as u64);
+        let mut request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}{path}", self.base))
+            .header(
+                "User-Agent",
+                concat!("c2pa-check/", env!("CARGO_PKG_VERSION")),
+            );
+        if !self.key.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", self.key));
+        }
+        let sent = if method == "GET" {
+            request
+                .body(())
+                .map_err(|err| err.to_string())
+                .and_then(|request| self.agent.run(request).map_err(|err| err.to_string()))
         } else {
-            format!("Bearer {}", self.key)
-        };
-        let agent = concat!("c2pa-check/", env!("CARGO_PKG_VERSION"));
-        let sent = match (method, payload) {
-            ("GET", _) => self
-                .agent
-                .get(url)
-                .header("Authorization", &authorization)
-                .header("User-Agent", agent)
-                .call(),
-            (_, body) => {
-                let request = match method {
-                    "PUT" => self.agent.put(url),
-                    "PATCH" => self.agent.patch(url),
-                    _ => self.agent.post(url),
-                }
-                .header("Authorization", &authorization)
-                .header("User-Agent", agent)
-                .header("Content-Type", "application/json");
-                match body {
-                    Some(body) => request.send(body),
-                    None => request.send_empty(),
-                }
+            for (name, value) in headers {
+                request = request.header(*name, *value);
             }
+            request
+                .body(body)
+                .map_err(|err| err.to_string())
+                .and_then(|request| {
+                    let request = self
+                        .agent
+                        .configure_request(request)
+                        .timeout_global(Some(timeout))
+                        .build();
+                    self.agent.run(request).map_err(|err| err.to_string())
+                })
         };
-        let mut response = sent.map_err(|err| err.to_string())?;
-        let status = response.status().as_u16();
-        let retry_after = response
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|seconds| *seconds > 0)
-            .map(Duration::from_secs);
-        let value = response
+        let mut response = sent?;
+        let body = response
             .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
             .read_to_vec()
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or(Value::Null);
+            .map_err(|err| err.to_string())?;
 
-        Ok((status, retry_after, value))
+        Ok(Reply {
+            status: response.status().as_u16(),
+            headers: response.headers().clone(),
+            body,
+        })
     }
 }
 
@@ -240,6 +294,10 @@ fn refusal(status: u16, body: &Value) -> (ApiError, bool) {
             status,
             code: field("code"),
             detail: field("message"),
+            rule: body
+                .pointer("/error/details/rule")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         },
         retryable,
     )
@@ -303,6 +361,59 @@ mod tests {
         assert_eq!(
             (err.status, err.code.as_str()),
             (402, "usage_limit_exceeded")
+        );
+    }
+
+    #[test]
+    fn a_post_without_a_body_is_sent_with_its_length_and_never_chunked() {
+        let (seen, sent) = std::sync::mpsc::channel();
+        let (base, server) = serve(2, move |request| {
+            seen.send(request.framing.clone()).unwrap();
+            (200, "{}".to_string())
+        });
+        let api = Api::new(base, "k".into()).without_waiting();
+
+        api.call("POST", "/webhooks/w1/test", None).unwrap();
+        api.call("GET", "/webhooks", None).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(sent.try_iter().collect::<Vec<_>>(), ["0 ", " "]);
+    }
+
+    #[test]
+    fn a_rate_limited_upload_is_sent_again_with_the_same_body_and_headers() {
+        let answers = std::sync::Mutex::new(vec![(200, ""), (429, "Retry-After: 2\r\n")]);
+        let (seen, sent) = std::sync::mpsc::channel();
+        let (base, server) = crate::test_server::serve_raw(2, move |request| {
+            seen.send((
+                request.authorization.clone(),
+                request.content_type.clone(),
+                request.body.clone(),
+            ))
+            .unwrap();
+            let (status, headers) = answers.lock().unwrap().pop().unwrap();
+            let body = match status {
+                200 => b"\x00\xff".to_vec(),
+                _ => br#"{"error":{"code":"rate_limited","retryable":true}}"#.to_vec(),
+            };
+            (status, headers.to_string(), body)
+        });
+
+        let reply = Api::new(base, "k".into())
+            .without_waiting()
+            .upload("/sign", &[("Content-Type", "image/webp")], b"RIFF")
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(reply.body, b"\x00\xff");
+        let expected = (
+            "Bearer k".to_string(),
+            "image/webp".to_string(),
+            b"RIFF".to_vec(),
+        );
+        assert_eq!(
+            sent.try_iter().collect::<Vec<_>>(),
+            [expected.clone(), expected]
         );
     }
 
